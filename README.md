@@ -51,11 +51,12 @@ Proposed model HP-CNN (`hp`) and simpler models (`cnn`, `logreg`); training data
 
     python proposed_model.py malicious_phish.csv new_urls.csv hp random hosts recent 42
 
-Further models (`lstm`, `trans`, `hpu` = HP-CNN without weights) and the second phishing source:
+Further models (`urlnet` = URLNet with its published layer sizes, `mlp`, `lstm`, `trans`, `hpu` = HP-CNN without weights) and the second phishing source:
 
     python build_second_source.py malicious_phish.csv new_urls.csv phishing-links-ACTIVE1.txt second_source.csv
     python model_comparison.py malicious_phish.csv new_urls.csv second_source.csv trans hosts recent 42
     python comparison_statistics.py new_urls.csv second_source.csv    # after all runs, in the same folder
+    python threshold_check.py new_urls.csv second_source.csv          # 5% threshold set on separate benign domains
 
 The second source is `phishing-links-ACTIVE` of https://github.com/Phishing-Database/Phishing.Database
 (commit 9cf962f541e19bf8c9440c0392421d6d628bbfd0, 24 December 2026).
@@ -118,6 +119,7 @@ matrices, so the later result is used. The cause of the difference is unknown. T
 - `keras_experiments.py`: shared functions and the earlier 50-epoch run on the original labels
 - `proposed_model.py`: HP-CNN and its comparison with simpler models on held-out new URLs
 - `model_comparison.py`, `comparison_statistics.py`: further deep learning models, second source and statistical tests
+- `threshold_check.py`: sets the 5% threshold on one half of the benign domains and tests it on the other half
 - `build_second_source.py`: prepares the second phishing source
 - `format_experiments.py`: the CNN and the format-robust pipelines
 - `results.zip`: folder `results/` with the audit results and the metrics and confusion matrix of every run

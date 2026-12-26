@@ -1,13 +1,14 @@
 """HP-CNN compared with further deep learning models, with an ablation of its domain weighting and a second phishing source.
 
 Usage: python model_comparison.py malicious_phish.csv new_urls.csv second_source.csv <model> <bare|hosts> <kaggle|recent> <seed>
-Models: hp = HP-CNN; hpu = HP-CNN without domain weighting; cnn; logreg; lstm = convolution and bidirectional LSTM;
-        trans = character-level transformer (two layers, four heads). lstm and trans read the first 160 characters.
+Models: mlp = TF-IDF and multilayer perceptron as in new_url_test.py; hp = HP-CNN; hpu = HP-CNN without domain weighting; cnn; logreg; lstm = convolution and bidirectional LSTM;
+        trans = character-level transformer (two layers, four heads). lstm and trans read the first 160 characters;
+        urlnet = URLNet (Le et al., 2018), full version with character and word branches and the published layer sizes.
 Data, inputs and held-out URLs are those of proposed_model.py. second_source.csv (column "url") contains phishing URLs of
 the Phishing.Database project whose addresses are not in the Kaggle file or new_urls.csv; they are used only for testing.
 Writes c_<model>_<input>_<data>_<seed>.json, and .npz with the malicious score of every held-out URL.
 """
-import json, os, sys, time, warnings, zlib
+import collections, fcntl, json, os, re, sys, time, warnings, zlib
 warnings.filterwarnings("ignore")
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 import numpy as np
@@ -79,6 +80,127 @@ if model_name == "logreg":
     vec = TfidfVectorizer(max_features=10000, analyzer="char", ngram_range=(3, 5), dtype=np.float32)
     clf = SGDClassifier(loss="log_loss", alpha=1e-6, max_iter=15, tol=1e-4, random_state=seed).fit(vec.fit_transform(x_tr), y_tr)
     prob = lambda s: clf.predict_proba(vec.transform(s))
+elif model_name == "mlp":
+    import tensorflow as tf
+    from sklearn.feature_extraction.text import CountVectorizer, TfidfVectorizer
+    tf.keras.utils.set_random_seed(seed)
+    with open("features.lock", "w") as lock:  # one process at a time: this step needs much memory
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        total = collections.Counter()  # same terms as TfidfVectorizer(max_features=10000), counted in parts to save memory
+        for part in range(0, len(x_tr), 60000):
+            c = CountVectorizer(analyzer="char", ngram_range=(3, 5))
+            m = np.asarray(c.fit_transform(x_tr.iloc[part:part + 60000]).sum(axis=0)).ravel()
+            total.update(dict(zip(c.get_feature_names_out().tolist(), m.tolist())))
+        terms = np.array(sorted(total), dtype=object)
+        top = (-np.array([total[t] for t in terms])).argsort()[:10000]
+        vec = TfidfVectorizer(vocabulary=sorted(terms[top]), analyzer="char", ngram_range=(3, 5), dtype=np.float32)
+        del total, terms, c, m
+        x = vec.fit_transform(x_tr)
+    inputs = k.Input(shape=(x.shape[1],), sparse=True)
+    h = k.Dropout(0.5)(k.Dense(64, activation="relu")(inputs))
+    h = k.Dropout(0.5)(k.Dense(32, activation="relu")(h))
+    net = k.Model(inputs, k.Dense(4, activation="softmax")(k.Dense(16, activation="relu")(h)))
+    net.compile(optimizer=k.Adam(0.001), loss="sparse_categorical_crossentropy", metrics=["accuracy"])
+    record["parameters"] = net.count_params()
+    log = tf.keras.callbacks.LambdaCallback(on_epoch_end=lambda e, l: print(e + 1, f"{l['accuracy']:.4f} {time.time() - start:.0f}s", flush=True))
+    net.fit(x, y_tr, epochs=int(os.environ.get("EPOCHS", 10)), batch_size=k.BATCH, verbose=0, callbacks=[log])
+    prob = lambda s: net.predict(vec.transform(s), batch_size=1024, verbose=0)
+elif model_name == "urlnet":
+    # Published settings: 200 characters, 200 words of up to 20 characters, embeddings of 32 values, 256 filters each of
+    # widths 3-6 per branch, dense layers 512 (per branch), 512, 256, 128. Special characters are words; words seen once
+    # in training are unknown (id 1). Batches are
+    # random; to save time, each is divided by length into four parts that are cut to their longest URL, and the gradients
+    # are added before the update, which gives the same step as the complete batch.
+    import tensorflow as tf
+    from tensorflow.keras import layers as L
+    tf.keras.utils.set_random_seed(seed)
+    token = re.compile(r"[A-Za-z0-9]+|[^A-Za-z0-9]")
+    size = collections.Counter()
+    for u in x_tr:
+        size.update(token.findall(u[:2000])[:200])
+    known = {q: j + 2 for j, q in enumerate(q for q, c in size.items() if c > 1)}
+    del size
+
+    def codes(a):
+        a = a.view(np.uint8).reshape(len(a), -1)
+        return np.where(a == 0, 0, np.where((a >= 32) & (a < 127), a - 31, 96)).astype(np.uint8)
+
+    def encode(s):
+        table, flat, count = {}, [], np.zeros(len(s), np.int32)
+        for j, u in enumerate(s):
+            t = [table.setdefault(q, len(table)) for q in token.findall(u[:2000])[:200]]
+            flat.append(np.array(t, np.int32))
+            count[j] = len(t)
+        words = list(table)
+        return dict(char=np.concatenate([codes(np.array([u[:200].encode("ascii", "replace") for u in s.iloc[j:j + 50000]], "S200")) for j in range(0, len(s), 50000)]),
+                    length=np.array([min(len(u), 200) for u in s], np.int32), flat=np.concatenate(flat), count=count,
+                    first=np.r_[0, np.cumsum(count)[:-1]], letters=codes(np.array([q[:20].encode("ascii", "replace") for q in words], "S20")),
+                    word=np.array([known.get(q, 1) for q in words], np.int32))
+
+    def batch(e, j):
+        a, b = max(8, e["length"][j].max()), max(8, e["count"][j].max())
+        pos = np.arange(b)[None] < e["count"][j][:, None]
+        t = np.zeros(pos.shape, np.int32)
+        t[pos] = np.concatenate([e["flat"][e["first"][i]:e["first"][i] + e["count"][i]] for i in j])
+        return e["char"][j, :a].astype(np.int32), np.where(pos, e["word"][t], 0).astype(np.int32), (e["letters"][t] * pos[..., None]).astype(np.int32)
+
+    masked = lambda q: tf.cast(q > 0, tf.float32)[..., None]
+    i = [L.Input((None,), dtype="int32"), L.Input((None,), dtype="int32"), L.Input((None, 20), dtype="int32")]
+    letters = L.Lambda(lambda q: tf.reduce_sum(q[0] * masked(q[1]), axis=2), output_shape=(None, 32))([L.Embedding(97, 32)(i[2]), i[2]])
+    sides = []
+    for e in (L.Embedding(97, 32)(i[0]), L.Add()([L.Embedding(len(known) + 2, 32)(i[1]), letters])):
+        h = L.Concatenate()([L.GlobalMaxPooling1D()(L.Conv1D(256, v, activation="relu")(e)) for v in (3, 4, 5, 6)])
+        sides.append(L.Dense(512, activation="relu")(L.Dropout(0.5)(h)))
+    h = L.Concatenate()(sides)
+    for v in (512, 256, 128):
+        h = L.Dense(v, activation="relu")(h)
+    net = tf.keras.Model(i, L.Dense(4, activation="softmax")(h))
+    opt, loss = tf.keras.optimizers.Adam(0.001), tf.keras.losses.SparseCategoricalCrossentropy()
+    record["parameters"] = net.count_params()
+    shape = [tf.TensorSpec((None, None), tf.int32), tf.TensorSpec((None, None), tf.int32), tf.TensorSpec((None, None, 20), tf.int32)]
+
+    total = [tf.Variable(tf.zeros_like(v), trainable=False) for v in net.trainable_variables]
+
+    @tf.function(input_signature=shape + [tf.TensorSpec((None,), tf.int32), tf.TensorSpec((), tf.float32)])
+    def part(c, q, m, t, share):
+        with tf.GradientTape() as g:
+            o = net([c, q, m], training=True)
+            v = share * loss(t, o)
+        for a, b in zip(total, g.gradient(v, net.trainable_variables)):
+            a.scatter_add(b) if isinstance(b, tf.IndexedSlices) else a.assign_add(b)
+        return tf.reduce_sum(tf.cast(tf.argmax(o, 1, tf.int32) == t, tf.int32))
+
+    @tf.function
+    def update():
+        opt.apply_gradients(zip([tf.convert_to_tensor(a) for a in total], net.trainable_variables))
+        for a in total:
+            a.assign(tf.zeros_like(a))
+
+    forward = tf.function(lambda c, q, m: net([c, q, m], training=False), input_signature=shape)
+    def prob(s):
+        s, r = pd.Series(np.asarray(s)), []
+        for p in range(0, len(s), 100000):
+            e = encode(s.iloc[p:p + 100000])
+            order, q = np.argsort(e["length"], kind="stable"), np.zeros((len(e["length"]), 4), np.float32)
+            for j in range(0, len(order), 1024):
+                q[order[j:j + 1024]] = forward(*batch(e, order[j:j + 1024])).numpy()
+            r.append(q)
+        return np.concatenate(r)
+
+    e, rng, limit = encode(x_tr), np.random.default_rng(seed), int(os.environ.get("STEPS", 0))
+    for epoch in range(int(os.environ.get("EPOCHS", 5))):
+        order, right = rng.permutation(len(y_tr)), 0
+        jobs = [order[j:j + 256] for j in range(0, len(order), 256)]
+        for n_step, j in enumerate(jobs[:limit or None]):
+            for q in np.array_split(j[np.argsort(e["length"][j], kind="stable")], 4):
+                right += int(part(*batch(e, q), y_tr[q].astype(np.int32), len(q) / len(j)))
+            update()
+            if limit and n_step % 50 == 0:
+                print(n_step, len(jobs), record["parameters"], f"{time.time() - start:.0f}s", flush=True)
+        print(epoch + 1, f"{right / len(order):.4f} {time.time() - start:.0f}s", flush=True)
+        if os.environ.get("VAL"):
+            print("test sample", (prob(url.iloc[te[:30000]]).argmax(1) == y[te[:30000]]).mean(), flush=True)
+    del e
 else:
     import tensorflow as tf
     from tensorflow.keras import layers as L
