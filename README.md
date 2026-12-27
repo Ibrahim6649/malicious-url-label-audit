@@ -1,7 +1,7 @@
 # Inverted Labels in a Public Malicious URL Dataset
 
 Code and results for the paper "Inverted Labels in a Public Malicious URL Dataset: A Corrected
-Benchmark and a Format-Robust Host-Path Network" by Ibrahim Saad Mohsin.
+Benchmark and a Format-Robust Host-Path Network" by Ibrahim Saad Mohsin, Lara Mwafaq Al-Sammarai and Saif S. Kareem.
 
 The last 96,005 rows of the Kaggle file are the PhishStorm data, with almost all of their labels inverted.
 This was first reported by Lamichhane et al. (doi: 10.5281/zenodo.23184584).
@@ -123,4 +123,4 @@ matrices, so the later result is used. The cause of the difference is unknown. T
 - `build_second_source.py`: prepares the second phishing source
 - `format_experiments.py`: the CNN and the format-robust pipelines
 - `results.zip`: folder `results/` with the audit results and the metrics and confusion matrix of every run
-- `original/`: the author's initial scripts
+- `original/`: the first author's initial scripts
